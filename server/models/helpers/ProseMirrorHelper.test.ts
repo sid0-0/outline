@@ -1,4 +1,5 @@
 // @vitest-isolate true
+import { randomUUID } from "node:crypto";
 import { faker } from "@faker-js/faker";
 import { Node } from "prosemirror-model";
 import type { DeepPartial } from "utility-types";
@@ -11,7 +12,12 @@ import { createContext } from "@server/context";
 import { parser, schema, serializer } from "@server/editor";
 import env from "@server/env";
 import { Attachment } from "@server/models";
-import { buildProseMirrorDoc, buildUser } from "@server/test/factories";
+import {
+  buildCollection,
+  buildDocument,
+  buildProseMirrorDoc,
+  buildUser,
+} from "@server/test/factories";
 import type { MentionAttrs } from "./ProsemirrorHelper";
 import { ProsemirrorHelper } from "./ProsemirrorHelper";
 
@@ -353,6 +359,164 @@ describe("ProsemirrorHelper", () => {
 
       const newDoc = await ProsemirrorHelper.processMentions(doc, user.teamId);
       expect(newDoc.content?.[0]?.content?.[0].attrs?.label).toEqual("Unknown");
+    });
+  });
+
+  describe("processDocumentMentions", () => {
+    const documentMention = (modelId: string, label: string) => ({
+      type: "mention",
+      attrs: {
+        id: randomUUID(),
+        type: MentionType.Document,
+        label,
+        modelId,
+      },
+    });
+
+    const labels = (data: ProsemirrorData) =>
+      data.content?.[0]?.content?.map((node) => node.attrs?.label);
+
+    it("should use the current title of readable documents", async () => {
+      const user = await buildUser();
+      const document = await buildDocument({
+        teamId: user.teamId,
+        userId: user.id,
+        title: "Old title",
+      });
+      await document.update({ title: "New title" });
+
+      const doc = buildProseMirrorDoc([
+        {
+          type: "paragraph",
+          content: [documentMention(document.id, "Old title")],
+        },
+      ]);
+
+      const result = await ProsemirrorHelper.processDocumentMentions(doc, user);
+      expect(labels(result)).toEqual(["New title"]);
+    });
+
+    it("should keep the label of documents the user cannot read", async () => {
+      const user = await buildUser();
+      const collection = await buildCollection({
+        teamId: user.teamId,
+        permission: null,
+      });
+      const privateDocument = await buildDocument({
+        teamId: user.teamId,
+        collectionId: collection.id,
+        userId: collection.createdById,
+        title: "Private title",
+      });
+      const otherDraft = await buildDocument({
+        teamId: user.teamId,
+        collectionId: null,
+        title: "Draft title",
+      });
+      const otherTeamDocument = await buildDocument({
+        title: "Other team title",
+      });
+
+      const doc = buildProseMirrorDoc([
+        {
+          type: "paragraph",
+          content: [
+            documentMention(privateDocument.id, "Stored private"),
+            documentMention(otherDraft.id, "Stored draft"),
+            documentMention(otherTeamDocument.id, "Stored other team"),
+          ],
+        },
+      ]);
+
+      const result = await ProsemirrorHelper.processDocumentMentions(doc, user);
+      expect(labels(result)).toEqual([
+        "Stored private",
+        "Stored draft",
+        "Stored other team",
+      ]);
+    });
+
+    it("should keep the label of deleted or missing documents", async () => {
+      const user = await buildUser();
+      const document = await buildDocument({
+        teamId: user.teamId,
+        userId: user.id,
+        title: "Deleted title",
+      });
+      await document.destroy();
+
+      const doc = buildProseMirrorDoc([
+        {
+          type: "paragraph",
+          content: [
+            documentMention(document.id, "Stored deleted"),
+            documentMention(randomUUID(), "Stored missing"),
+          ],
+        },
+      ]);
+
+      const result = await ProsemirrorHelper.processDocumentMentions(doc, user);
+      expect(labels(result)).toEqual(["Stored deleted", "Stored missing"]);
+    });
+
+    it("should not change other nodes or user mentions", async () => {
+      const user = await buildUser();
+      const document = await buildDocument({
+        teamId: user.teamId,
+        userId: user.id,
+      });
+
+      const doc = buildProseMirrorDoc([
+        {
+          type: "heading",
+          attrs: { level: 1 },
+          content: [{ type: "text", text: "Heading" }],
+        },
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "mention",
+              attrs: {
+                id: randomUUID(),
+                type: MentionType.User,
+                label: "Stored user",
+                actorId: user.id,
+                modelId: user.id,
+              },
+            },
+            { type: "text", text: " and " },
+            documentMention(document.id, "Stored document"),
+          ],
+        },
+      ]);
+
+      const result = await ProsemirrorHelper.processDocumentMentions(doc, user);
+      const expected = doc.toJSON();
+      expected.content[1].content[2].attrs.label = document.title;
+      expect(result).toEqual(expected);
+    });
+
+    it("should not mutate the input", async () => {
+      const user = await buildUser();
+      const document = await buildDocument({
+        teamId: user.teamId,
+        userId: user.id,
+      });
+      const data: ProsemirrorData = buildProseMirrorDoc([
+        {
+          type: "paragraph",
+          content: [documentMention(document.id, "Stored document")],
+        },
+      ]).toJSON();
+      const snapshot = structuredClone(data);
+
+      const result = await ProsemirrorHelper.processDocumentMentions(
+        data,
+        user
+      );
+      expect(labels(result)).toEqual([document.title]);
+      expect(data).toEqual(snapshot);
     });
   });
 

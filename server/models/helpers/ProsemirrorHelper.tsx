@@ -47,6 +47,7 @@ import parseDocumentSlug from "@shared/utils/parseDocumentSlug";
 import { isRTL } from "@shared/utils/rtl";
 import { UrlHelper } from "@shared/utils/UrlHelper";
 import { isInternalUrl } from "@shared/utils/urls";
+import isUUID from "validator/lib/isUUID";
 import attachmentCreator from "@server/commands/attachmentCreator";
 import { plugins, schema, parser } from "@server/editor";
 import env from "@server/env";
@@ -54,6 +55,7 @@ import { ValidationError } from "@server/errors";
 import Logger from "@server/logging/Logger";
 import { trace } from "@server/logging/tracing";
 import Attachment from "@server/models/Attachment";
+import DocumentModel from "@server/models/Document";
 import User from "@server/models/User";
 import FileStorage from "@server/storage/files";
 import type { Context } from "@server/types";
@@ -1074,6 +1076,93 @@ export class ProsemirrorHelper extends SharedProsemirrorHelper {
 
       return node;
     }
+
+    return transformMentions(json);
+  }
+
+  /**
+   * Returns a copy of the Prosemirror data in which the labels of document
+   * mentions are replaced with the current titles of the mentioned documents.
+   * Labels of documents that the user cannot read, or that are deleted or
+   * missing, are kept as stored. The input is not modified.
+   *
+   * @param data the Prosemirror data or node to process.
+   * @param user the user that the mentioned documents must be readable by.
+   * @returns the Prosemirror data with updated document mention labels.
+   */
+  static async processDocumentMentions(
+    data: ProsemirrorData | Node,
+    user: User
+  ): Promise<ProsemirrorData> {
+    const json: ProsemirrorData =
+      "toJSON" in data ? data.toJSON() : structuredClone(data);
+
+    const getDocumentId = (node: ProsemirrorData) =>
+      node.type === "mention" &&
+      node.attrs?.type === MentionType.Document &&
+      typeof node.attrs.modelId === "string"
+        ? node.attrs.modelId
+        : undefined;
+
+    const documentIds = new Set<string>();
+
+    const collectDocumentIds = (node: ProsemirrorData) => {
+      const documentId = getDocumentId(node);
+      if (documentId && isUUID(documentId)) {
+        documentIds.add(documentId);
+      }
+      node.content?.forEach(collectDocumentIds);
+    };
+
+    collectDocumentIds(json);
+
+    if (!documentIds.size) {
+      return json;
+    }
+
+    // Drafts are included, the read policy decides whether they are visible.
+    const documents = await DocumentModel.scope({
+      method: ["withMembership", user.id],
+    }).findAll({
+      attributes: [
+        "id",
+        "title",
+        "teamId",
+        "collectionId",
+        "createdById",
+        "publishedAt",
+      ],
+      where: {
+        id: [...documentIds],
+        teamId: user.teamId,
+      },
+    });
+
+    // Policies import the models, which import this helper, so they are loaded
+    // lazily to avoid registering abilities before the models are defined.
+    const { can } = await import("@server/policies");
+
+    const titles = new Map<string, string>();
+    for (const document of documents) {
+      if (can(user, "read", document)) {
+        titles.set(document.id, document.displayTitle);
+      }
+    }
+
+    const transformMentions = (node: ProsemirrorData): ProsemirrorData => {
+      const documentId = getDocumentId(node);
+      const title = documentId ? titles.get(documentId) : undefined;
+
+      return {
+        ...node,
+        ...(title !== undefined
+          ? { attrs: { ...node.attrs, label: title } }
+          : {}),
+        ...(node.content
+          ? { content: node.content.map(transformMentions) }
+          : {}),
+      };
+    };
 
     return transformMentions(json);
   }

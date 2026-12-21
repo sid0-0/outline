@@ -912,6 +912,19 @@ router.post(
       return;
     }
 
+    // Get document with fresh mentions so that they can be exported correctly
+    const documentWithUpdatedMentions = Document.build({
+      id: document.id,
+      teamId: document.teamId,
+      title: document.title,
+      icon: document.icon,
+      preferences: document.preferences,
+      content: await ProsemirrorHelper.processDocumentMentions(
+        DocumentHelper.toProsemirror(document),
+        user
+      ),
+    });
+
     if (accept?.includes(ExportContentType.Docx)) {
       ctx.set("Content-Type", ExportContentType.Docx);
       ctx.set(
@@ -920,7 +933,7 @@ router.post(
           type: "attachment",
         })
       );
-      ctx.body = await DocumentHelper.toDocx(document, {
+      ctx.body = await DocumentHelper.toDocx(documentWithUpdatedMentions, {
         baseUrl: user.team.url,
       });
       return;
@@ -930,7 +943,7 @@ router.post(
     let content: string;
 
     const toMarkdown = async () =>
-      DocumentHelper.toMarkdown(document, {
+      DocumentHelper.toMarkdown(documentWithUpdatedMentions, {
         signedUrls,
         teamId: user.teamId,
         commonMark: true,
@@ -942,7 +955,7 @@ router.post(
 
     if (format === FileOperationFormat.HTMLZip) {
       contentType = "text/html";
-      content = await DocumentHelper.toHTML(document, {
+      content = await DocumentHelper.toHTML(documentWithUpdatedMentions, {
         centered: true,
         includeMermaid: true,
       });
